@@ -20,6 +20,14 @@ check(idMatch !== null, 'client.js 未找到 window.__ModuleLoader__.load({ id }
 check(idMatch?.[1] === manifest.name, `client.js 的 id (${String(idMatch?.[1])}) 必须等于包名 (${String(manifest.name)})`)
 
 // 2) 客户端入口必须被 exports 暴露，且文件存在。
+// engines.dsh：空字符串、非法或 workspace: 范围会拒绝**所有**版本（官方文档明确），提前挡住。
+if (manifest.engines?.dsh !== undefined) {
+  const range = String(manifest.engines.dsh).trim()
+  check(range !== '', 'engines.dsh 不能为空（空范围会拒绝所有 DSH 版本）')
+  check(!range.startsWith('workspace:'), 'engines.dsh 不能是 workspace: 范围（会拒绝所有 DSH 版本）')
+  check(/^[0-9^~<>=*.\-+a-zA-Z| ]+$/u.test(range), `engines.dsh 看起来不是合法范围：${range}`)
+}
+
 const clientExport = manifest.exports?.['./client']
 check(typeof clientExport === 'string', 'package.json exports 缺少 "./client"')
 check(typeof clientExport !== 'string' || existsSync(join(root, clientExport)), `exports["./client"] 指向的文件不存在：${String(clientExport)}`)

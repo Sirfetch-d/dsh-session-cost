@@ -1,6 +1,6 @@
 {
   "name": "dsh-session-cost",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Show the current session's total spend (estimated from real token usage, cross-checked against the DeepSeek account or API-key balance) in the DSH Web/Desktop UI.",
   "type": "module",
   "license": "MIT",
@@ -23,7 +23,8 @@
     "opencode-go"
   ],
   "engines": {
-    "node": ">=22.15"
+    "node": ">=22.15",
+    "dsh": "^0.3.0-rc.1"
   },
   "icon": "./icon.svg",
   "files": [

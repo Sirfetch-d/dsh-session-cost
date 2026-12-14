@@ -18,6 +18,11 @@
 - **今日消费**（跨会话统计本机日志，按北京时区切日）；
 - **订阅额度**：OpenCode Go 的 5 小时 / 本周 / 本月周期用量、剩余与重置倒计时。
 
+**兼容性**
+
+- DSH `^0.3.0-rc.1`（写在 `engines.dsh` 里；版本不匹配时安装会被明确拒绝，而不是静默失效）；
+- Node `>=22.15`（会话日志是 zstd，用到 `zlib.zstdDecompressSync`）。
+
 **你需要什么**
 
 - 一个装好的 DSH：官网 <https://www.deepseek.com/harness/>，源码
