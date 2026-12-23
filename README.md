@@ -174,13 +174,14 @@ profile 重载会复用已缓存的模块，只有新进程才会重新读取文
 token、折合多少钱**。热力图面板底部那一段就是渲染它（这一段**不在**消费弹窗里）。
 
 - `days`：1–365，默认 30；越界/非法值回落到默认或上限；
-- 不需要 live 会话（只读本机日志），但走同一套栅栏：回环来源 + `connection.requestRejection`；
+- 不需要 live 会话（只读本机日志），但走同一套栅栏：`connection.requestRejection`（与 `/api` 相同的 Host/Origin + 浏览器会话校验）；
 - token 与金额口径与「金额口径」一节完全一致（同一个折叠链路、同一套价目表）；
 - 返回 `{ ok: true, providers: { status, days, label, rows, tokens, currency, priced, converted, display, sessions, truncated, since, until } }`，
   每行是 `{ provider, tokens, amount, display, currency, priced, converted, native }`；
 - 展示币种是人民币、而某个 provider 只有美元价目（例如 OpenCode Go）时：配了 `usdToCny` 就折算并标 `converted`；
   没配就把原生金额放在 `native` 里，由调用方展示成 `$x.xx*`——不支持就显示 `—`，不编数字；
-- 结果按 `todayCacheMs` 缓存，文件级解析结果按 `(窗口, size, mtime)` 缓存。
+- 结果按 `todayCacheMs` 缓存；文件级缓存按窗口保存折叠状态与已读字节位置，
+  只追加的日志从上次位置续读（纯文本按行、多帧 zstd 按帧），文件被截短或重写才整份重读。
 
 ## 余额说明
 
@@ -192,6 +193,8 @@ token、折合多少钱**。热力图面板底部那一段就是渲染它（这�
   按每条结算事件自身时间过滤后计价。默认窗口按**北京时区（UTC+8）**切日，
   可用 `todayTimezoneOffsetMinutes` 改成别的时区。它统计的是**本机全部会话**，
   与「当前会话」不是同一个数；子代理会话有自己的日志，因此也会被计入。
+  文件级缓存记住每个日志已读到的字节位置：日志被追加时只解码、解析新增的部分，
+  不再每次重读整份文件；首轮（进程启动后）仍会完整读一遍当日日志。
 - 余额是**账户级**数据：同一账号下的其他客户端/会话也会体现在「会话期间余额变化」里，
   面板上有对应说明。插件在首次观测到该会话时记下基线，重启后会重新取基线。
 - 余额查询有 `balanceCacheMs` 短缓存，避免每次渲染都打网络；余额只有两位小数，
@@ -212,7 +215,8 @@ token、折合多少钱**。热力图面板底部那一段就是渲染它（这�
 - **不上传任何数据**：会话日志只在本机读（估价、「今日消费」、按 provider 统计都是本地扫描），
   插件没有遥测、没有统计上报。
 - **对 UI 只开本机路由**：`GET /plugin/session-cost` 与 `/plugin/session-cost/providers`，
-  只接受回环来源，并复用 DSH 连接层自带的校验（`connection.requestRejection`），没有自造鉴权。
+  复用 DSH 连接层自带的校验（`connection.requestRejection`，与 `/api` 同一套 Host/Origin + 浏览器会话校验），
+  没有自造鉴权；因此用 `--host` 绑到局域网 / tailnet 地址提供 Web UI 时也能正常取数。
 - **想彻底断网又保留 token 明细**：`balanceSource: off` + `subscription.enabled: false`，
   此时插件只读本机日志，不发起任何对外请求。
 

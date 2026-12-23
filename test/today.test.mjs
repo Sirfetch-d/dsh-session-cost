@@ -1,6 +1,6 @@
 /** 「今日消费」跨会话统计的单元测试：窗口计算、日志读取、按目录取最新、文件缓存。 */
 import { strict as assert } from 'node:assert'
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -166,6 +166,185 @@ test('文件级缓存：内容未变时第二轮不再重新解析，变了才�
     assert.equal(third.parsed, 1)
     const factor = isPeak(inside) ? 1 : 0.5
     assert.equal(summarizeCost(third.routes, { currency: 'CNY', prices: {} }).amount, 2 * 2 * factor)
+  } finally {
+    cleanup()
+  }
+})
+
+test('纯文本日志追加后从上次位置续读，结果与全量重读一致', () => {
+  const { root, add, cleanup } = makeRoot()
+  const now = Date.now()
+  const window = dayWindow(now, 480)
+  const inside = window.start + 3_600_000
+  try {
+    const path = add('--w--', 'session-a', 'session.jsonl', [settlement(0, inside, { input: 1_000_000 })], now)
+    const cache = new Map()
+    const first = collectWindowUsage({ root, windowStart: window.start, windowEnd: window.end, cache })
+    assert.equal(first.parsed, 1)
+    // 只追加新行，旧前缀不动。
+    appendFileSync(path, `${settlement(1, inside, { input: 2_000_000 })}\n`)
+    const later = now + 5000
+    utimesSync(path, later / 1000, later / 1000)
+    const second = collectWindowUsage({ root, windowStart: window.start, windowEnd: window.end, cache })
+    assert.equal(second.parsed, 1, '增长的文本文件应走增量路径而不是重读整份')
+    const fresh = collectWindowUsage({ root, windowStart: window.start, windowEnd: window.end })
+    assert.deepEqual(second.routes, fresh.routes)
+    assert.equal(second.routes['deepseek-official\u0000deepseek-flash'].peak.calls
+      + second.routes['deepseek-official\u0000deepseek-flash'].offPeak.calls, 2)
+  } finally {
+    cleanup()
+  }
+})
+
+test('多帧 zstd 追加新帧后只解码新帧，结果与全量一致', () => {
+  const { root, cleanup } = makeRoot()
+  const now = Date.now()
+  const window = dayWindow(now, 480)
+  const inside = window.start + 3_600_000
+  try {
+    const dir = join(root, '--w--', 'session-z')
+    mkdirSync(dir, { recursive: true })
+    const path = join(dir, 'session.v4.jsonl.zstd')
+    writeFileSync(path, zstdCompressSync(Buffer.from(`${settlement(0, inside, { input: 1_000_000 })}\n`)))
+    const cache = new Map()
+    const first = collectWindowUsage({ root, windowStart: window.start, windowEnd: window.end, cache })
+    assert.equal(first.parsed, 1)
+    appendFileSync(path, zstdCompressSync(Buffer.from(`${settlement(1, inside, { input: 2_000_000 })}\n`)))
+    const later = now + 5000
+    utimesSync(path, later / 1000, later / 1000)
+    const second = collectWindowUsage({ root, windowStart: window.start, windowEnd: window.end, cache })
+    assert.equal(second.parsed, 1)
+    const fresh = collectWindowUsage({ root, windowStart: window.start, windowEnd: window.end })
+    assert.deepEqual(second.routes, fresh.routes)
+  } finally {
+    cleanup()
+  }
+})
+
+test('跨追加的同一 (turn, step) 结算仍按后写覆盖，不会重复累计', () => {
+  const { root, add, cleanup } = makeRoot()
+  const now = Date.now()
+  const window = dayWindow(now, 480)
+  const inside = window.start + 3_600_000
+  try {
+    const path = add('--w--', 'session-replace', 'session.jsonl', [
+      settlement(0, inside, { input: 1_000_000 }, { turn: 3, step: 7 }),
+    ], now)
+    const cache = new Map()
+    collectWindowUsage({ root, windowStart: window.start, windowEnd: window.end, cache })
+    appendFileSync(path, `${settlement(1, inside, { input: 2_000_000 }, { turn: 3, step: 7 })}\n`)
+    const later = now + 5000
+    utimesSync(path, later / 1000, later / 1000)
+    const second = collectWindowUsage({ root, windowStart: window.start, windowEnd: window.end, cache })
+    const fresh = collectWindowUsage({ root, windowStart: window.start, windowEnd: window.end })
+    assert.deepEqual(second.routes, fresh.routes)
+    const route = second.routes['deepseek-official\u0000deepseek-flash']
+    assert.equal(route.peak.uncachedInput + route.offPeak.uncachedInput, 2_000_000)
+    assert.equal(route.peak.calls + route.offPeak.calls, 1)
+  } finally {
+    cleanup()
+  }
+})
+
+test('zstd 末帧写了一半时不丢已有结果，补齐后从该帧帧头重试', () => {
+  const { root, cleanup } = makeRoot()
+  const now = Date.now()
+  const window = dayWindow(now, 480)
+  const inside = window.start + 3_600_000
+  try {
+    const dir = join(root, '--w--', 'session-torn')
+    mkdirSync(dir, { recursive: true })
+    const path = join(dir, 'session.v4.jsonl.zstd')
+    const head = zstdCompressSync(Buffer.from(`${settlement(0, inside, { input: 1_000_000 })}\n`))
+    const next = zstdCompressSync(Buffer.from(`${settlement(1, inside, { input: 2_000_000 })}\n`))
+    writeFileSync(path, Buffer.concat([head, next.subarray(0, next.length - 5)]))
+    const cache = new Map()
+    const first = collectWindowUsage({ root, windowStart: window.start, windowEnd: window.end, cache })
+    assert.equal(first.routes['deepseek-official\u0000deepseek-flash'].peak.calls
+      + first.routes['deepseek-official\u0000deepseek-flash'].offPeak.calls, 1, '撕裂的末帧不应被计入')
+    appendFileSync(path, next.subarray(next.length - 5))
+    const later = now + 5000
+    utimesSync(path, later / 1000, later / 1000)
+    const second = collectWindowUsage({ root, windowStart: window.start, windowEnd: window.end, cache })
+    const fresh = collectWindowUsage({ root, windowStart: window.start, windowEnd: window.end })
+    assert.deepEqual(second.routes, fresh.routes, '补齐后的帧应被续读进来')
+    assert.equal(second.routes['deepseek-official\u0000deepseek-flash'].peak.calls
+      + second.routes['deepseek-official\u0000deepseek-flash'].offPeak.calls, 2)
+  } finally {
+    cleanup()
+  }
+})
+
+test('未换行的半行在追加补齐后才计入', () => {
+  const { root, cleanup } = makeRoot()
+  const now = Date.now()
+  const window = dayWindow(now, 480)
+  const inside = window.start + 3_600_000
+  try {
+    const dir = join(root, '--w--', 'session-partial')
+    mkdirSync(dir, { recursive: true })
+    const path = join(dir, 'session.jsonl')
+    const line = settlement(0, inside, { input: 1_000_000 })
+    writeFileSync(path, line.slice(0, line.length - 20))
+    const cache = new Map()
+    const first = collectWindowUsage({ root, windowStart: window.start, windowEnd: window.end, cache })
+    assert.deepEqual(first.routes, {})
+    appendFileSync(path, `${line.slice(line.length - 20)}\n`)
+    const later = now + 5000
+    utimesSync(path, later / 1000, later / 1000)
+    const second = collectWindowUsage({ root, windowStart: window.start, windowEnd: window.end, cache })
+    const fresh = collectWindowUsage({ root, windowStart: window.start, windowEnd: window.end })
+    assert.deepEqual(second.routes, fresh.routes)
+    assert.equal(second.routes['deepseek-official\u0000deepseek-flash'].peak.calls
+      + second.routes['deepseek-official\u0000deepseek-flash'].offPeak.calls, 1)
+  } finally {
+    cleanup()
+  }
+})
+
+test('文件被重写（旧前缀指纹不匹配）时放弃增量并整份重读', () => {
+  const { root, add, cleanup } = makeRoot()
+  const now = Date.now()
+  const window = dayWindow(now, 480)
+  const inside = window.start + 3_600_000
+  try {
+    const path = add('--w--', 'session-rewrite', 'session.jsonl', [settlement(0, inside, { input: 1_000_000 })], now)
+    const cache = new Map()
+    collectWindowUsage({ root, windowStart: window.start, windowEnd: window.end, cache })
+    // 前缀被换掉且文件更大：增量读必须退化为整份重读，不能把旧内容继续留在结果里。
+    writeFileSync(path, `${settlement(1, inside, { input: 5_000_000 })}\n${settlement(2, inside, { input: 5_000_000 })}\n`)
+    const later = now + 5000
+    utimesSync(path, later / 1000, later / 1000)
+    const second = collectWindowUsage({ root, windowStart: window.start, windowEnd: window.end, cache })
+    const fresh = collectWindowUsage({ root, windowStart: window.start, windowEnd: window.end })
+    assert.deepEqual(second.routes, fresh.routes)
+    assert.equal(second.parsed, 1)
+  } finally {
+    cleanup()
+  }
+})
+
+test('文件缓存按窗口隔开，切换窗口不会挤掉今日的缓存', () => {
+  const { root, add, cleanup } = makeRoot()
+  const now = Date.now()
+  const window = dayWindow(now, 480)
+  const inside = window.start + 3_600_000
+  try {
+    add('--w--', 'session-a', 'session.jsonl', [settlement(0, inside, { input: 1_000_000 })], now)
+    const cache = new Map()
+    const todayFirst = collectWindowUsage({ root, windowStart: window.start, windowEnd: window.end, cache })
+    const provider = collectWindowUsage({ root, windowStart: window.start - 29 * 86_400_000, windowEnd: window.end, cache })
+    const todayAgain = collectWindowUsage({ root, windowStart: window.start, windowEnd: window.end, cache })
+    assert.equal(todayFirst.parsed, 1)
+    assert.equal(todayAgain.parsed, 0, '今日窗口的条目应仍在缓存里')
+    assert.deepEqual(todayAgain.routes, todayFirst.routes)
+    assert.equal(provider.parsed, 1)
+    // 超过窗口上限后，最久未用的窗口被淘汰，当前窗口一定保留。
+    for (let days = 2; days <= 7; days += 1) {
+      collectWindowUsage({ root, windowStart: window.start - days * 86_400_000, windowEnd: window.end, cache })
+    }
+    const windows = new Set([...cache.values()].map(entry => entry.windowStart))
+    assert.ok(windows.size <= 4, `缓存不应超过 4 个窗口，实际 ${windows.size}`)
   } finally {
     cleanup()
   }

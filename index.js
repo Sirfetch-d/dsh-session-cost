@@ -478,7 +478,8 @@ class SessionCostRuntime {
    * 「今日消费」：跨会话统计本机会话日志里落在今日窗口内的结算。
    *
    * 与余额不同，这个数字不依赖任何账号接口，所以只要插件启用就计算；结果按
-   * `todayCacheMs` 复用，文件级解析结果另按 `(窗口, size, mtime)` 缓存。
+   * `todayCacheMs` 复用。文件级缓存按窗口保存折叠状态与已读字节位置，
+   * 只追加的日志只续读新增部分（见 lib/session-log.js）。
    * @param {string} currency - 展示币种。
    * @returns {object} 今日消费段。
    */
@@ -617,16 +618,6 @@ class SessionCostRuntime {
 }
 
 /**
- * 判断请求是否来自本机回环地址。
- * @param {import('node:http').IncomingMessage} req - 请求。
- * @returns {boolean} 回环返回 true。
- */
-function isLoopback(req) {
-  const address = req.socket?.remoteAddress ?? ''
-  return address === '' || address === '::1' || address === '::ffff:127.0.0.1' || address.startsWith('127.')
-}
-
-/**
  * 发送 JSON 响应。
  * @param {import('node:http').ServerResponse} res - 响应。
  * @param {number} status - HTTP 状态码。
@@ -666,11 +657,9 @@ export function apply(ctx, config) {
   /** 请求处理器：先过栅栏，再返回 JSON；任何异常都降级成 ok:false。 */
   const handler = async (req, res) => {
     try {
-      if (!isLoopback(req)) {
-        sendJson(res, 403, { ok: false, reason: 'forbidden' })
-        return
-      }
-      // 与 /api 同源的 Host/Origin + 浏览器会话校验；connection 缺失时跳过。
+      // 只靠与 /api 同源的 Host/Origin + 浏览器会话校验（connection.requestRejection）。
+      // 刻意不自己再判 remoteAddress：DSH 支持 --host 绑到局域网 / tailnet 地址，
+      // 那时浏览器是合法用户，但源地址不是回环，自造的「必须回环」会把整个功能挡掉。
       const rejection = ctx.get('connection')?.requestRejection?.({ headers: req.headers })
       if (rejection !== undefined) {
         sendJson(res, rejection, { ok: false, reason: 'unauthorized' })
@@ -694,15 +683,11 @@ export function apply(ctx, config) {
   /**
    * 「按 provider 统计」处理器：给热力图面板按天数要一份跨会话统计。
    *
-   * 与主路由同一套栅栏（回环 + `requestRejection`），但**不需要 live 会话**：
+   * 与主路由同一套栅栏（只靠 `requestRejection`），但**不需要 live 会话**：
    * 它只读本机会话日志，所以不传 session 也能用。
    */
   const providersHandler = (req, res) => {
     try {
-      if (!isLoopback(req)) {
-        sendJson(res, 403, { ok: false, reason: 'forbidden' })
-        return
-      }
       const rejection = ctx.get('connection')?.requestRejection?.({ headers: req.headers })
       if (rejection !== undefined) {
         sendJson(res, rejection, { ok: false, reason: 'unauthorized' })

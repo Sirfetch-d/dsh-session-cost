@@ -152,13 +152,22 @@ test('闸栏拒绝时返回 401/403，不回数据', async () => {
   }
 })
 
-test('非回环来源直接 403', async () => {
-  const { ctx, captured } = fakeCtx()
-  apply(ctx, { balanceSource: 'off' })
-  const remote = { url: '/plugin/session-cost?session=s1', method: 'GET', headers: {}, socket: { remoteAddress: '10.0.0.8' } }
-  const { status, body } = await call(captured, '', {}, remote)
-  assert.equal(status, 403)
-  assert.equal(body.reason, 'forbidden')
+test('非回环来源不另设闸：由 connection.requestRejection 决定放行或拒绝', async () => {
+  // DSH 支持 --host 绑到局域网 / tailnet 地址，那时浏览器源地址不是回环但仍是合法用户；
+  // 插件只靠 connection.requestRejection，不再自造「必须回环」的闸。
+  const remote = { url: '/plugin/session-cost?session=s1', method: 'GET', headers: {}, socket: { remoteAddress: '100.73.170.61' } }
+  const allowed = fakeCtx()
+  apply(allowed.ctx, { balanceSource: 'off' })
+  const ok = await call(allowed.captured, '', {}, remote)
+  assert.equal(ok.status, 200)
+  assert.equal(ok.body.ok, true)
+  assert.equal(ok.body.sessionId, 's1')
+
+  const refused = fakeCtx({ reject: 401 })
+  apply(refused.ctx, { balanceSource: 'off' })
+  const denied = await call(refused.captured, '', {}, remote)
+  assert.equal(denied.status, 401)
+  assert.equal(denied.body.reason, 'unauthorized')
 })
 
 test('非法会话 id / 会话不在活动状态都安静失败', async () => {
