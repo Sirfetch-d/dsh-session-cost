@@ -174,7 +174,7 @@ profile 重载会复用已缓存的模块，只有新进程才会重新读取文
 token、折合多少钱**。热力图面板底部那一段就是渲染它（这一段**不在**消费弹窗里）。
 
 - `days`：1–365，默认 30；越界/非法值回落到默认或上限；
-- 不需要 live 会话（只读本机日志），但走同一套栅栏：`connection.requestRejection`（与 `/api` 相同的 Host/Origin + 浏览器会话校验）；
+- 不需要 live 会话（只读本机日志），但走同一套准入：路由取 webserver 默认的 `auth: required`（`webserver/authorize` → Connection 校验 Host/Origin + 浏览器会话）；
 - token 与金额口径与「金额口径」一节完全一致（同一个折叠链路、同一套价目表）；
 - 返回 `{ ok: true, providers: { status, days, label, rows, tokens, currency, priced, converted, display, sessions, truncated, since, until } }`，
   每行是 `{ provider, tokens, amount, display, currency, priced, converted, native }`；
@@ -214,9 +214,10 @@ token、折合多少钱**。热力图面板底部那一段就是渲染它（这�
 - **没配置的凭据不会发请求**：没有 `OPENCODE_GO_API_KEY` 时那次请求根本不会发生，页面显示「未配置」。
 - **不上传任何数据**：会话日志只在本机读（估价、「今日消费」、按 provider 统计都是本地扫描），
   插件没有遥测、没有统计上报。
-- **对 UI 只开本机路由**：`GET /plugin/session-cost` 与 `/plugin/session-cost/providers`，
-  复用 DSH 连接层自带的校验（`connection.requestRejection`，与 `/api` 同一套 Host/Origin + 浏览器会话校验），
-  没有自造鉴权；因此用 `--host` 绑到局域网 / tailnet 地址提供 Web UI 时也能正常取数。
+- **对 UI 的两条宿主路由**：`GET /plugin/session-cost` 与 `/plugin/session-cost/providers`，
+  路由不传 `auth`（webserver 默认 `required`），由 `webserver/authorize` 触发 Connection 的
+  来源 + 凭据校验（与 `/api` 同一套 Host/Origin + 浏览器会话校验），插件没有自造鉴权；
+  因此用 `--host` 绑到局域网 / tailnet 地址提供 Web UI 时也能正常取数。
 - **想彻底断网又保留 token 明细**：`balanceSource: off` + `subscription.enabled: false`，
   此时插件只读本机日志，不发起任何对外请求。
 
@@ -311,13 +312,15 @@ test/               单元测试（计价/折叠/今日/订阅）、宿主冒烟
 并用 `useProjection('tokenUsage')` 作为「本会话有新消费」的刷新信号（会话切换、窗口重新
 可见、30 秒兜底轮询也会触发）。
 
-路由本身复用 connection 的信任与鉴权栅栏：`ctx.connection.requestRejection({ headers })`
-与 `/api` 通道同一套 Host/Origin + 浏览器会话校验，无 cookie 时为 401。
+路由本身不传 `auth`，取 webserver 默认的 `required`：webserver 在调用 handler 前触发
+`webserver/authorize`，由 Connection 按来源与凭据策略准入（与 `/api` 同一套 Host/Origin +
+浏览器会话校验；未通过时直接回 401 `unauthorized` 或 403 `forbidden`，不会进 handler）。
+因此插件**不自判回环地址**（`--host` 绑到 tailnet / 局域网时浏览器是合法用户）也不自己调
+旧版的 `connection.requestRejection()`（0.3 里已移除）。
 
-> 注：`ctx.connection.rpc.handle()` 是文档化的逻辑 RPC 注册口，但在当前版本里它由连接服务
-> 自身、缺少 `webServer` 注入的上下文执行 `owner.webServer`，任何外部调用者都会拿到
-> `cannot get property "webServer" without inject`（已实测复现）。所以本插件退回到
-> webserver 精确路由 + 显式调用 `requestRejection`。
+> 注：`ctx.connection.rpc.handle()` 曾经试过，在 0.2.x 上因连接服务自身上下文缺少
+> `webServer` 注入而报 `cannot get property "webServer" without inject`（已实测复现），
+> 所以走 webserver 精确路由。
 
 ## 开发
 

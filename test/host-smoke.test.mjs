@@ -63,9 +63,6 @@ function fakeCtx(options = {}) {
         return () => { captured.routes.delete(route.path) }
       },
     },
-    connection: options.noConnection === true ? undefined : {
-      requestRejection: () => options.reject === undefined ? undefined : options.reject,
-    },
   }
   const ctx = {
     baseUrl: options.baseUrl ?? 'file:///tmp/session-cost-test/',
@@ -141,33 +138,26 @@ test('余额查询关闭时返回完整的估算结果', async () => {
   assert.equal(body.bounds.settlements, 1)
 })
 
-test('闸栏拒绝时返回 401/403，不回数据', async () => {
-  for (const rejection of [401, 403]) {
-    const { ctx, captured } = fakeCtx({ reject: rejection })
-    apply(ctx, { balanceSource: 'off' })
-    const { status, body } = await call(captured, '/plugin/session-cost?session=s1')
-    assert.equal(status, rejection)
-    assert.equal(body.ok, false)
-    assert.equal(body.reason, 'unauthorized')
+test('两条路由都不传 auth：由 webserver 默认的 required 准入（不把路由设成 anonymous）', async () => {
+  const { ctx, captured } = fakeCtx()
+  apply(ctx, { balanceSource: 'off' })
+  for (const path of ['/plugin/session-cost', '/plugin/session-cost/providers']) {
+    const route = captured.routes.get(path)
+    assert.ok(route !== undefined, `应注册 ${path}`)
+    assert.equal(route.auth, undefined, `${path} 不应写 auth（默认 required）；写成 anonymous 会绕开鉴权`)
   }
 })
 
-test('非回环来源不另设闸：由 connection.requestRejection 决定放行或拒绝', async () => {
+test('非回环来源不另设闸：来自 --host 指定地址的请求照常返回数据', async () => {
   // DSH 支持 --host 绑到局域网 / tailnet 地址，那时浏览器源地址不是回环但仍是合法用户；
-  // 插件只靠 connection.requestRejection，不再自造「必须回环」的闸。
+  // 准入由 webserver/authorize（Connection）负责，插件不再自造「必须回环」或 requestRejection。
   const remote = { url: '/plugin/session-cost?session=s1', method: 'GET', headers: {}, socket: { remoteAddress: '100.73.170.61' } }
-  const allowed = fakeCtx()
-  apply(allowed.ctx, { balanceSource: 'off' })
-  const ok = await call(allowed.captured, '', {}, remote)
+  const { ctx, captured } = fakeCtx()
+  apply(ctx, { balanceSource: 'off' })
+  const ok = await call(captured, '', {}, remote)
   assert.equal(ok.status, 200)
   assert.equal(ok.body.ok, true)
   assert.equal(ok.body.sessionId, 's1')
-
-  const refused = fakeCtx({ reject: 401 })
-  apply(refused.ctx, { balanceSource: 'off' })
-  const denied = await call(refused.captured, '', {}, remote)
-  assert.equal(denied.status, 401)
-  assert.equal(denied.body.reason, 'unauthorized')
 })
 
 test('非法会话 id / 会话不在活动状态都安静失败', async () => {
@@ -235,8 +225,8 @@ test('余额接口失败时只标记失败，不影响金额', async () => {
   }
 })
 
-test('没有 webServer/connection 时 apply 不抛异常', () => {
-  const bare = fakeCtx({ noWebServer: true, noConnection: true })
+test('没有 webServer 时 apply 不抛异常', () => {
+  const bare = fakeCtx({ noWebServer: true })
   assert.doesNotThrow(() => { apply(bare.ctx, {}) })
   assert.equal(bare.captured.route, undefined)
   // 卸载：清掉注册重试的定时器，测试进程才能退出。

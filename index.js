@@ -7,7 +7,8 @@
  * 2. 用 `lib/pricing.js` 的单价把 token 折算成金额；
  * 3. 通过已登录的 DeepSeek 账号或当前 API key 读取账户余额，给出会话期间余额变化；
  * 4. 把以上结果挂在 `GET /plugin/session-cost?session=<id>`，由浏览器半成品取回；
- *    该路由复用 connection 自己的 Host/Origin 与浏览器会话栅栏（`requestRejection`）。
+ *    路由不传 auth，取 webserver 默认的 `required`：webserver 在调用 handler 前走
+ *    `webserver/authorize`，由 Connection 按其来源与凭据策略准入（与 `/api` 同一套校验）。
  *
  * 本文件刻意不使用任何 `@deepseek-ai/*` 导入：本地 bundle 的宿主半成品在 profile
  * 目录中被 Node 直接解析，只有相对导入和 node: 内置模块保证可解析。所有 harness
@@ -637,14 +638,18 @@ function sendJson(res, status, body) {
 /**
  * 挂载插件：注册 `GET /plugin/session-cost?session=<id>`。
  *
- * 关于通道选择：`ctx.connection.rpc.handle()` 是文档化的逻辑 RPC 注册口，但它在
- * 当前版本里由连接服务自身、缺少 `webServer` 注入的上下文执行 `owner.webServer`，
- * 任何外部调用者都会拿到 `cannot get property "webServer" without inject`（已实测）。
- * 因此这里退回到 webserver 的精确路由，并显式复用 connection 自己的信任/鉴权栅栏
- * （`requestRejection`），使它与 `/api` 通道享有同一套 Host/Origin 与浏览器会话校验。
+ * 鉴权：两条路由都**不传 `auth`**，即 webserver 默认的 `required`。webserver 在调用
+ * handler 前触发 `webserver/authorize`，由 Connection 按来源与凭据策略准入（与 `/api`
+ * 同一套 Host/Origin + 浏览器会话校验；未通过时 webserver 直接回 401 `unauthorized`
+ * 或 403 `forbidden`，不会进 handler）。
+ *
+ * 刻意不做两件多余的事：不自判 `req.socket.remoteAddress` 是否回环——DSH 支持 `--host`
+ * 绑到局域网 / tailnet 地址，那时浏览器是合法用户，自造的「必须回环」会把整个功能挡掉
+ * （0.3.0-rc.x 上曾因此出现「宿主数据不可用」）；也不调用旧版里存在、0.3 已移除的
+ * `connection.requestRejection()`。
  *
  * 注册只用 `ctx.get` + `ctx.effect` 两个必定存在的原语：服务可能在本行挂载之后才
- * 就绪，所以先立即试一次，失败就每秒重试直到 `webServer` 与 `connection` 都在。
+ * 就绪，所以先立即试一次，失败就每秒重试直到 `webServer` 可用。
  * 缺少这些服务（headless 等）时插件保持安静，不影响应用。
  * @param {object} ctx - 插件上下文。
  * @param {object} [config] - 插件配置。
@@ -654,17 +659,9 @@ export function apply(ctx, config) {
   const runtime = new SessionCostRuntime(ctx, config)
   runtime.debug(`plugin apply currency=${String(runtime.settings.currency)} balanceSource=${String(runtime.settings.balanceSource)}`)
 
-  /** 请求处理器：先过栅栏，再返回 JSON；任何异常都降级成 ok:false。 */
+  /** 请求处理器：返回 JSON（准入已由 webserver 的默认 auth 完成）；任何异常都降级成 ok:false。 */
   const handler = async (req, res) => {
     try {
-      // 只靠与 /api 同源的 Host/Origin + 浏览器会话校验（connection.requestRejection）。
-      // 刻意不自己再判 remoteAddress：DSH 支持 --host 绑到局域网 / tailnet 地址，
-      // 那时浏览器是合法用户，但源地址不是回环，自造的「必须回环」会把整个功能挡掉。
-      const rejection = ctx.get('connection')?.requestRejection?.({ headers: req.headers })
-      if (rejection !== undefined) {
-        sendJson(res, rejection, { ok: false, reason: 'unauthorized' })
-        return
-      }
       const url = new URL(req.url ?? ROUTE, 'http://127.0.0.1')
       const sessionId = url.searchParams.get('session') ?? ''
       if (sessionId === '' || sessionId.length > 200) {
@@ -683,16 +680,11 @@ export function apply(ctx, config) {
   /**
    * 「按 provider 统计」处理器：给热力图面板按天数要一份跨会话统计。
    *
-   * 与主路由同一套栅栏（只靠 `requestRejection`），但**不需要 live 会话**：
+   * 与主路由同一套准入（webserver 默认 auth required），但**不需要 live 会话**：
    * 它只读本机会话日志，所以不传 session 也能用。
    */
   const providersHandler = (req, res) => {
     try {
-      const rejection = ctx.get('connection')?.requestRejection?.({ headers: req.headers })
-      if (rejection !== undefined) {
-        sendJson(res, rejection, { ok: false, reason: 'unauthorized' })
-        return
-      }
       const url = new URL(req.url ?? PROVIDER_ROUTE, 'http://127.0.0.1')
       const days = Number(url.searchParams.get('days') ?? DEFAULT_PROVIDER_DAYS)
       const providers = runtime.providerReport(runtime.settings.currency, days)
@@ -710,11 +702,11 @@ export function apply(ctx, config) {
     if (dispose !== undefined) return true
     attempts += 1
     const webServer = ctx.get('webServer')
-    const connection = ctx.get('connection')
-    runtime.debug(`register attempt#${String(attempts)} (${label}) webServer=${webServer === undefined ? 'missing' : 'ready'} connection=${connection === undefined ? 'missing' : 'ready'}`)
+    runtime.debug(`register attempt#${String(attempts)} (${label}) webServer=${webServer === undefined ? 'missing' : 'ready'}`)
     if (webServer === undefined || typeof webServer.register !== 'function') return false
     try {
       dispose = ctx.effect(() => {
+        // 不传 auth → 默认 required：webserver 准入（webserver/authorize → Connection）。
         const offMain = webServer.register({ kind: 'exact', path: ROUTE, handler })
         const offProviders = webServer.register({ kind: 'exact', path: PROVIDER_ROUTE, handler: providersHandler })
         return () => { offMain(); offProviders() }
